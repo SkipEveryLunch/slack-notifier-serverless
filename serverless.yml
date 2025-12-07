@@ -1,0 +1,42 @@
+service: codebuild-slack-notifier
+
+frameworkVersion: "4"
+
+provider:
+  name: aws
+  runtime: nodejs22.x
+  region: ap-southeast-2
+  stage: dev
+
+functions:
+  stgEventHandler:
+    handler: index.handler
+    environment:
+      SLACK_WEBHOOK_URL: ${env:SLACK_WEBHOOK_URL}
+      ENVIRONMENT: stg
+    events:
+      - eventBridge:
+          pattern:
+            source:
+              - aws.codebuild
+            detail-type:
+              - CodeBuild Build State Change
+            detail:
+              project-name:
+                - slack-notification
+              build-status:
+                - SUCCEEDED
+                - FAILED
+
+      - eventBridge:
+          pattern:
+            source:
+              - aws.codepipeline
+            detail-type:
+              - CodePipeline Pipeline Execution State Change
+            detail:
+              pipeline:
+                - slack-notification-pipeline
+              state:
+                - SUCCEEDED
+                - FAILED
