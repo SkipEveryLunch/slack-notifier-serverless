@@ -40,3 +40,22 @@ functions:
               state:
                 - SUCCEEDED
                 - FAILED
+
+  prodEventHandler:
+    handler: index.handler
+    environment:
+      SLACK_WEBHOOK_URL: ${env:SLACK_WEBHOOK_URL}
+      ENVIRONMENT: prod
+    events:
+      - eventBridge:
+          pattern:
+            source:
+              - aws.codebuild
+            detail-type:
+              - CodeBuild Build State Change
+            detail:
+              project-name:
+                - slack-notification-2
+              build-status:
+                - SUCCEEDED
+                - FAILED

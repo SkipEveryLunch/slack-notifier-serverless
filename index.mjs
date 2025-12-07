@@ -1,18 +1,26 @@
 // index.mjs
 
-// 環境変数から Slack Webhook URL を取得
+// ==============================
+// 定数・環境変数
+// ==============================
+const SERVICE_NAME = "サーバーAPI";
+const ENVIRONMENT = process.env.ENVIRONMENT || "unknown";
+const DEFAULT_REGION = process.env.AWS_REGION || "ap-southeast-2";
+
+// ==============================
+// Slack 関連
+// ==============================
 function getSlackWebhookUrl() {
   const url = process.env.SLACK_WEBHOOK_URL;
-
   if (!url) {
     throw new Error("SLACK_WEBHOOK_URL environment variable is not set");
   }
-
   return url;
 }
 
-// Slack にメッセージ送信
-async function sendToSlack(webhookUrl, text) {
+async function sendToSlack(text) {
+  const webhookUrl = getSlackWebhookUrl();
+
   const res = await fetch(webhookUrl, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
@@ -26,94 +34,154 @@ async function sendToSlack(webhookUrl, text) {
   }
 }
 
-// CodeBuild イベントの処理
-function handleCodeBuildEvent(detail) {
+// ==============================
+// メッセージ文言ヘルパー
+// ==============================
+
+// CodeBuild ステータス -> 日本語メッセージ
+function formatBuildStatusJa(buildStatus) {
+  if (buildStatus === "SUCCEEDED") {
+    return "イメージビルド成功 :white_check_mark:";
+  }
+  if (buildStatus === "FAILED") {
+    return "イメージビルド失敗 :x:";
+  }
+  // success / failed 以外は感知しない
+  return null;
+}
+
+// CodePipeline ステート -> 日本語メッセージ
+function formatPipelineStateJa(state) {
+  if (state === "SUCCEEDED") {
+    return "デプロイ成功 :white_check_mark:";
+  }
+  if (state === "FAILED") {
+    return "デプロイ失敗 :x:";
+  }
+  // success / failed 以外は感知しない
+  return null;
+}
+
+// ==============================
+// メッセージ組み立て
+// ==============================
+
+function formatCodeBuildMessage(detail) {
   const projectName = detail["project-name"];
   const buildStatus = detail["build-status"];
   const buildId = detail["build-id"];
-  const additionalInfo = detail["additional-information"] || {};
-  const logs = additionalInfo["logs"] || {};
+  const logs = detail["additional-information"]?.logs || {};
   const cloudWatchLogsUrl = logs["deep-link"];
-  const environment = process.env.ENVIRONMENT || "unknown";
 
   console.log(`[CodeBuild] Project: ${projectName}, Status: ${buildStatus}`);
 
-  const textLines = [
-    `🔨 *CodeBuild* result [${environment.toUpperCase()}]:`,
-    `• Project: *${projectName}*`,
-    `• Status: *${buildStatus}*`,
+  const statusText = formatBuildStatusJa(buildStatus);
+  if (!statusText) {
+    // success / failed 以外は通知不要
+    console.log("[CodeBuild] status is not SUCCEEDED/FAILED, ignore.");
+    return null;
+  }
+
+  const lines = [
+    // 例: [サーバーAPI][staging] イメージビルド成功 :white_check_mark:
+    `[${SERVICE_NAME}][${ENVIRONMENT}] ${statusText}`,
   ];
 
   if (buildId) {
-    textLines.push(`• Build ID: \`${buildId}\``);
+    lines.push(`ビルドID: \`${buildId}\``);
   }
 
   if (cloudWatchLogsUrl) {
-    textLines.push(`• Logs: ${cloudWatchLogsUrl}`);
+    lines.push(`ログ: ${cloudWatchLogsUrl}`);
   }
 
   return {
-    text: textLines.join("\n"),
+    text: lines.join("\n"),
     metadata: { project: projectName, status: buildStatus },
   };
 }
 
-// CodePipeline イベントの処理
-function handleCodePipelineEvent(detail) {
+function formatCodePipelineMessage(detail) {
   const pipeline = detail.pipeline;
   const state = detail.state;
   const executionId = detail["execution-id"];
-  const region = detail.region || process.env.AWS_REGION || "ap-southeast-2";
-  const environment = process.env.ENVIRONMENT || "unknown";
+  const region = detail.region || DEFAULT_REGION;
 
   console.log(`[CodePipeline] Pipeline: ${pipeline}, State: ${state}`);
 
-  // CodePipeline のコンソールリンクを生成
-  const pipelineUrl = `https://console.aws.amazon.com/codesuite/codepipeline/pipelines/${pipeline}/view?region=${region}`;
+  const stateText = formatPipelineStateJa(state);
+  if (!stateText) {
+    // success / failed 以外は通知不要
+    console.log("[CodePipeline] state is not SUCCEEDED/FAILED, ignore.");
+    return null;
+  }
 
-  const textLines = [
-    `🚀 *CodePipeline* result [${environment.toUpperCase()}]:`,
-    `• Pipeline: *${pipeline}*`,
-    `• State: *${state}*`,
+  const pipelineUrl =
+    `https://console.aws.amazon.com/codesuite/codepipeline` +
+    `/pipelines/${pipeline}/view?region=${region}`;
+
+  const lines = [
+    // 例: [サーバーAPI][staging] デプロイ成功 :white_check_mark:
+    `[${SERVICE_NAME}][${ENVIRONMENT}] ${stateText}`,
   ];
 
   if (executionId) {
-    textLines.push(`• Execution ID: \`${executionId}\``);
+    lines.push(`実行ID: \`${executionId}\``);
   }
 
-  textLines.push(`• Console: ${pipelineUrl}`);
+  lines.push(`コンソール: ${pipelineUrl}`);
 
   return {
-    text: textLines.join("\n"),
+    text: lines.join("\n"),
     metadata: { pipeline, state },
   };
 }
 
-export const handler = async (event, context) => {
-  console.log("=== Event from EventBridge ===");
-  console.log(JSON.stringify(event, null, 2));
+// ==============================
+// イベント種別ごとのルーティング
+// ==============================
 
-  const source = event.source;
-  const detailType = event["detail-type"];
-  const detail = event.detail || {};
+function buildSlackPayloadFromEvent(event) {
+  const { source, detail = {}, "detail-type": detailType } = event;
 
-  let result;
-
-  // イベントソースに応じて処理を分岐
   if (source === "aws.codebuild" && detailType === "CodeBuild Build State Change") {
-    result = handleCodeBuildEvent(detail);
-  } else if (
+    return formatCodeBuildMessage(detail);
+  }
+
+  if (
     source === "aws.codepipeline" &&
     detailType === "CodePipeline Pipeline Execution State Change"
   ) {
-    result = handleCodePipelineEvent(detail);
-  } else {
-    console.error(`Unknown event source: ${source}, detail-type: ${detailType}`);
-    throw new Error(`Unsupported event source: ${source}`);
+    return formatCodePipelineMessage(detail);
   }
 
-  const webhookUrl = getSlackWebhookUrl();
-  await sendToSlack(webhookUrl, result.text);
+  console.error(`Unknown event source: ${source}, detail-type: ${detailType}`);
+  throw new Error(`Unsupported event source: ${source}`);
+}
+
+// ==============================
+// Lambda ハンドラ
+// ==============================
+
+export const handler = async (event) => {
+  console.log("=== Event from EventBridge ===");
+  console.log(JSON.stringify(event, null, 2));
+
+  const { source } = event;
+  const result = buildSlackPayloadFromEvent(event);
+
+  // success / failed 以外のイベントは無視（Slack 通知しない）
+  if (!result) {
+    return {
+      statusCode: 200,
+      body: JSON.stringify({
+        message: "ignored",
+        source,
+      }),
+    };
+  }
+
+  await sendToSlack(result.text);
 
   return {
     statusCode: 200,
